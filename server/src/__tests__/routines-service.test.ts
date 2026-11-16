@@ -251,6 +251,27 @@ describeEmbeddedPostgres("routine service live-execution coalescing", () => {
     expect(f.wakeups).toEqual([]);
   });
 
+  it("dispatches a routine under a parent task without deadlocking its own task insert", async () => {
+    // The dispatch transaction keeps its routine lock while the task commits on another
+    // connection. A parent-task row lock held by that transaction stalled the insert forever.
+    // An agent-authored revision makes dispatch check (and so lock for) that author.
+    const f = await seedFixture();
+    const editorId = randomUUID();
+    await db.insert(agents).values({ id: editorId, companyId: f.companyId, name: "Editor", status: "active", adapterType: "process" });
+    const parent = await f.issueSvc.create(f.companyId, { projectId: f.projectId, title: "Routine parent", status: "todo" });
+    await f.svc.update(f.routine.id, { parentIssueId: parent.id }, { agentId: editorId });
+    let timer: NodeJS.Timeout | undefined;
+    const run = await Promise.race([
+      f.svc.runRoutine(f.routine.id, { source: "manual" }, {}),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error("routine dispatch did not finish: parent task lock deadlock")), 10_000);
+      }),
+    ]).finally(() => clearTimeout(timer));
+    expect(run.status).toBe("issue_created");
+    const [child] = await db.select().from(issues).where(eq(issues.id, run.linkedIssueId!));
+    expect(child?.parentId).toBe(parent.id);
+  }, 20_000);
+
   it("lets only a person choose an unauthenticated public webhook trigger", async () => {
     const f = await seedFixture();
     const webhook = { kind: "webhook", enabled: true, replayWindowSec: 300 } as const;

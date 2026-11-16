@@ -1887,7 +1887,10 @@ export function routineService(
       await assertAgentInteraction(tx, { companyId: input.routine.companyId, actorAgentId: interactionActorAgentId,
         actorCompanyId: interactionActorCompanyId,
         operation: "assign", targetAgentId: assigneeAgentId, parentIssueId: input.routine.parentIssueId,
-        texts: [title, description ?? ""], lock: true });
+        // No row locks: issueSvc.create below commits on another connection and repeats this
+        // check with locks in its own transaction. Holding the parent task or agents here made
+        // that insert wait on this transaction, which waits on the insert: a pool deadlock.
+        texts: [title, description ?? ""] });
 
       if (input.trigger && (input.source === "webhook" || input.source === "schedule")) {
         const currentTrigger = await txDb.select().from(routineTriggers).where(eq(routineTriggers.id, input.trigger.id)).then((rows) => rows[0]);

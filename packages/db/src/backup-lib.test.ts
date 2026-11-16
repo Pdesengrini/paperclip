@@ -710,6 +710,72 @@ describeEmbeddedPostgres("runDatabaseBackup", () => {
   );
 
   it(
+    "restores U+2028, U+2029 and carriage returns byte-for-byte without psql",
+    async () => {
+      const sourceConnectionString = await createTempDatabase();
+      const restoreConnectionString = await createSiblingDatabase(
+        sourceConnectionString,
+        "paperclip_line_separator_restore_target",
+      );
+      const backupDir = createTempDir("paperclip-db-line-separator-backup-");
+      const sourceSql = postgres(sourceConnectionString, { max: 1, onnotice: () => {} });
+      const restoreSql = postgres(restoreConnectionString, { max: 1, onnotice: () => {} });
+      const originalPgDumpPath = process.env.PAPERCLIP_PG_DUMP_PATH;
+      const originalPsqlPath = process.env.PAPERCLIP_PSQL_PATH;
+      process.env.PAPERCLIP_PG_DUMP_PATH = "/bin/false";
+      process.env.PAPERCLIP_PSQL_PATH = "/bin/false";
+      // JSON.stringify leaves U+2028/U+2029 raw, so they reach the backup inside one line.
+      const note = "line sep para sep crlf\r\nend cr\rend";
+
+      try {
+        await sourceSql.unsafe(`
+          CREATE TABLE "public"."line_separator_records" (
+            "id" integer PRIMARY KEY,
+            "note" text NOT NULL,
+            "payload" jsonb NOT NULL
+          );
+        `);
+        await sourceSql`
+          INSERT INTO "public"."line_separator_records" ("id", "note", "payload")
+          VALUES (1, ${note}, ${sourceSql.json({ note })})
+        `;
+
+        const result = await runDatabaseBackup({
+          connectionString: sourceConnectionString,
+          backupDir,
+          retention: { dailyDays: 7, weeklyWeeks: 4, monthlyMonths: 1 },
+          filenamePrefix: "paperclip-line-separator-test",
+          backupEngine: "auto",
+        });
+
+        await runDatabaseRestore({
+          connectionString: restoreConnectionString,
+          backupFile: result.backupFile,
+        });
+
+        const rows = await restoreSql.unsafe<{ note: string; payload: { note: string } }[]>(`
+          SELECT "note", "payload" FROM "public"."line_separator_records"
+        `);
+        expect(rows).toEqual([{ note, payload: { note } }]);
+      } finally {
+        if (originalPgDumpPath === undefined) {
+          delete process.env.PAPERCLIP_PG_DUMP_PATH;
+        } else {
+          process.env.PAPERCLIP_PG_DUMP_PATH = originalPgDumpPath;
+        }
+        if (originalPsqlPath === undefined) {
+          delete process.env.PAPERCLIP_PSQL_PATH;
+        } else {
+          process.env.PAPERCLIP_PSQL_PATH = originalPsqlPath;
+        }
+        await sourceSql.end();
+        await restoreSql.end();
+      }
+    },
+    60_000,
+  );
+
+  it(
     "restores legacy public-only backups without migration history",
     async () => {
       const restoreConnectionString = await createTempDatabase();

@@ -1,6 +1,5 @@
 import { createReadStream, createWriteStream, existsSync, mkdirSync, readdirSync, statSync, unlinkSync } from "node:fs";
 import { basename, dirname, resolve } from "node:path";
-import { createInterface } from "node:readline";
 import { spawn } from "node:child_process";
 import { open as openFile, rename as renameFile, statfs as statfsFile } from "node:fs/promises";
 import { pipeline } from "node:stream/promises";
@@ -705,14 +704,32 @@ async function hasStatementBreakpoints(backupFile: string): Promise<boolean> {
   }
 }
 
+// Split on "\n" only. readline also breaks on "\r", U+2028 and U+2029, and
+// JSON.stringify leaves U+2028/U+2029 raw inside one dumped line, so rejoining
+// readline's lines with "\n" corrupted text values and broke jsonb literals.
+async function* readBackupLines(stream: AsyncIterable<string>): AsyncGenerator<string> {
+  // Partial-line pieces; only each new chunk is scanned, so long rows stay linear.
+  let pending: string[] = [];
+  for await (const chunk of stream) {
+    let start = 0;
+    let newline = chunk.indexOf("\n");
+    while (newline >= 0) {
+      pending.push(chunk.slice(start, newline));
+      yield pending.join("");
+      pending = [];
+      start = newline + 1;
+      newline = chunk.indexOf("\n", start);
+    }
+    if (start < chunk.length) pending.push(chunk.slice(start));
+  }
+  if (pending.length > 0) yield pending.join("");
+}
+
 async function* readRestoreStatements(backupFile: string): AsyncGenerator<string> {
   const raw = createReadStream(backupFile);
   const stream = backupFile.endsWith(".gz") ? raw.pipe(createGunzip()) : raw;
   stream.setEncoding("utf8");
-  const reader = createInterface({
-    input: stream,
-    crlfDelay: Infinity,
-  });
+  const reader = readBackupLines(stream as AsyncIterable<string>);
   let statementLines: string[] = [];
 
   const flushStatement = () => {
@@ -723,7 +740,7 @@ async function* readRestoreStatements(backupFile: string): AsyncGenerator<string
 
   try {
     for await (const line of reader) {
-      if (line === STATEMENT_BREAKPOINT) {
+      if (line === STATEMENT_BREAKPOINT || line === `${STATEMENT_BREAKPOINT}\r`) {
         const statement = flushStatement();
         if (statement.length > 0) {
           yield statement;
@@ -738,7 +755,7 @@ async function* readRestoreStatements(backupFile: string): AsyncGenerator<string
       yield trailingStatement;
     }
   } finally {
-    reader.close();
+    await reader.return(undefined);
     stream.destroy();
     raw.destroy();
   }

@@ -107,11 +107,26 @@ const BACKUP_VERIFY_TAIL_BYTES = 8 * 1024;
 const PG_DUMP_COMPLETION_MARKER = "-- PostgreSQL database dump complete";
 const PAPERCLIP_COMPLETION_MARKER = "-- Paperclip database backup complete";
 
-/** A guard failure (space, size, or time) must never trigger a retry/fallback. */
+/** Free-space numbers of a backup the preflight refused before any dump started. */
+export type BackupPreflightRefusal = {
+  freeBytes: number | null;
+  requiredBytes: number | null;
+  databaseBytes: number;
+};
+
+/**
+ * A guard failure (space, size, or time) must never trigger an immediate
+ * retry/fallback. `preflight` is set only when the free-space check refused
+ * the backup before it started, so a scheduler may retry that case sooner
+ * than a dump that ran and was aborted.
+ */
 export class BackupGuardError extends Error {
-  constructor(message: string) {
+  readonly preflight: BackupPreflightRefusal | null;
+
+  constructor(message: string, preflight: BackupPreflightRefusal | null = null) {
     super(message);
     this.name = "BackupGuardError";
+    this.preflight = preflight;
   }
 }
 
@@ -432,6 +447,7 @@ async function assertBackupHasFreeSpace(
   if (freeBytes === null) {
     throw new BackupGuardError(
       `Refusing to start backup: cannot determine free space in ${backupDir}. `,
+      { freeBytes: null, requiredBytes: null, databaseBytes },
     );
   }
   const requiredBytes = Math.max(
@@ -444,6 +460,7 @@ async function assertBackupHasFreeSpace(
       `Refusing to start backup: ${formatByteCount(freeBytes)} free in ${backupDir} is below the required `
         + `${formatByteCount(requiredBytes)} (${guard.minFreeSpaceMultiplier}x database size `
         + `${formatByteCount(databaseBytes)}${floor}). Free disk space before you retry.`,
+      { freeBytes, requiredBytes, databaseBytes },
     );
   }
 }

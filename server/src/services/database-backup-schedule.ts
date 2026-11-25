@@ -47,6 +47,9 @@ export async function findLatestServerBackup(
 
 export const DEFAULT_INTERRUPTED_BACKUP_BACKOFF_MS = 60 * 60 * 1000;
 
+/** Retry delay after the disk-space preflight refuses a scheduled backup. */
+export const DEFAULT_REFUSED_BACKUP_RETRY_MS = 60 * 60 * 1000;
+
 export type InterruptedServerBackups = {
   count: number;
   newestMtimeMs: number | null;

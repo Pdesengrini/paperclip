@@ -18,7 +18,7 @@ import { idleBackupWakeMarker, markIdleBackupWakeRequired } from "../services/id
 import { DELIVERY_QUEUES } from "../services/delivery-work-notifications.js";
 import { decisionService, decisionRetentionService, toolAccessService, githubConnectionEventService, reconcileBuiltInAgentsOnStartup, reconcileCodexLocalManagedHomesOnStartup, reconcilePersistedRuntimeServicesOnStartup, expirePendingInteractionsOnClosedIssues } from "../services/index.js";
 
-import { companies, runDatabaseBackup, type Db } from "@paperclipai/db";
+import { BackupGuardError, companies, runDatabaseBackup, type Db } from "@paperclipai/db";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { resolveLocalRuntimeApiUrl } from "../runtime-api.js";
 import { onNativeWorkspaceFinalizationRelease, releaseNativeWorkspaceFinalization } from "../services/native-workspace-finalization-notifications.js";
@@ -1227,6 +1227,37 @@ describe("startServer feedback export wiring", () => {
       await vi.waitFor(() => expect(registration![1].nextRunAt!()).toBe(statSync(dump).mtimeMs + 60 * 60_000));
       expect(runDatabaseBackup).not.toHaveBeenCalled();
     } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+
+  it("retries a backup the disk guard refused after an hour and logs free and required bytes", async () => {
+    const directory = mkdtempSync(path.join(tmpdir(), "startup-backup-refused-"));
+    const nowSpy = vi.spyOn(Date, "now");
+    try {
+      vi.mocked(runDatabaseBackup).mockRejectedValueOnce(new BackupGuardError(
+        "Refusing to start backup: fixture",
+        { freeBytes: 11 * 2 ** 30, requiredBytes: 12 * 2 ** 30, databaseBytes: 12 * 2 ** 30 },
+      ));
+      loadConfigMock.mockReturnValue(buildTestConfig({
+        databaseBackupEnabled: true, databaseBackupDir: directory, databaseBackupIntervalMinutes: 24 * 60,
+      }));
+      await startServer();
+      const registration = deliveryWorkRegisterMock.mock.calls.find(([queue]) => queue === DELIVERY_QUEUES.databaseBackups);
+      expect(registration).toBeDefined();
+      // No prior dump: the first run is the startup catch-up, well before one interval.
+      await vi.waitFor(() => expect(registration![1].nextRunAt!()).toBeLessThan(Date.now() + 60 * 60_000));
+      const dueAt = registration![1].nextRunAt!();
+      nowSpy.mockReturnValue(dueAt);
+      await expect(registration![1].run(new AbortController().signal)).rejects.toThrow("Refusing to start backup");
+      expect(runDatabaseBackup).toHaveBeenCalledOnce();
+      expect(registration![1].nextRunAt!()).toBe(dueAt + 60 * 60_000);
+      expect(logger.warn).toHaveBeenCalledWith(
+        expect.objectContaining({ freeBytes: 11 * 2 ** 30, requiredBytes: 12 * 2 ** 30, retryDelayMinutes: 60 }),
+        "Automatic database backup refused before start; retrying before the next interval",
+      );
+    } finally {
+      nowSpy.mockRestore();
       rmSync(directory, { recursive: true, force: true });
     }
   });

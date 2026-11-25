@@ -87,6 +87,48 @@ describe("automatic database backup scheduling", () => {
     expect(s.coordinator.nextWakeAt()).toBe(now + 4 * intervalMs);
   });
 
+  it("retries a refused backup on the short cadence until one is accepted, then anchors to it", async () => {
+    const s = setup(), now = Date.now();
+    const retryMs = intervalMs / 6;
+    const refused = Object.assign(new Error("Refusing to start backup"), { refused: true });
+    s.run.mockRejectedValueOnce(refused).mockRejectedValueOnce(refused);
+    const retryDelayAfterError = vi.fn((error: unknown) => (error as { refused?: boolean }).refused ? retryMs : null);
+    await registerDatabaseBackupWork(s.coordinator, { intervalMs, run: s.run, retryDelayAfterError }).ready;
+    await vi.advanceTimersByTimeAsync(intervalMs);
+    expect(s.run).toHaveBeenCalledOnce();
+    expect(retryDelayAfterError).toHaveBeenCalledWith(refused);
+    expect(s.coordinator.nextWakeAt()).toBe(now + intervalMs + retryMs);
+    await vi.advanceTimersByTimeAsync(retryMs);
+    expect(s.run).toHaveBeenCalledTimes(2);
+    expect(s.coordinator.nextWakeAt()).toBe(now + intervalMs + 2 * retryMs);
+    await vi.advanceTimersByTimeAsync(retryMs);
+    expect(s.run).toHaveBeenCalledTimes(3);
+    // The accepted retry is the new anchor: the next run is one interval after it.
+    expect(s.coordinator.nextWakeAt()).toBe(now + 2 * intervalMs + 2 * retryMs);
+    expect(s.onError).toHaveBeenCalledTimes(2);
+    expect(s.execute).not.toHaveBeenCalled();
+  });
+
+  it("keeps the full interval after a dump that started and failed", async () => {
+    const s = setup(), now = Date.now();
+    s.run.mockRejectedValueOnce(new Error("Database backup aborted after 3601s"));
+    const retryDelayAfterError = vi.fn(() => null);
+    await registerDatabaseBackupWork(s.coordinator, { intervalMs, run: s.run, retryDelayAfterError }).ready;
+    await vi.advanceTimersByTimeAsync(intervalMs);
+    expect(retryDelayAfterError).toHaveBeenCalledOnce();
+    expect(s.coordinator.nextWakeAt()).toBe(now + 2 * intervalMs);
+    await vi.advanceTimersByTimeAsync(intervalMs - 1);
+    expect(s.run).toHaveBeenCalledOnce();
+  });
+
+  it("never schedules a refusal retry later than the regular slot", async () => {
+    const s = setup(), now = Date.now();
+    s.run.mockRejectedValueOnce(new Error("Refusing to start backup"));
+    await registerDatabaseBackupWork(s.coordinator, { intervalMs, run: s.run, retryDelayAfterError: () => 5 * intervalMs }).ready;
+    await vi.advanceTimersByTimeAsync(intervalMs);
+    expect(s.coordinator.nextWakeAt()).toBe(now + 2 * intervalMs);
+  });
+
   it("keeps the schedule after the backup owner skips an overlapping manual backup", async () => {
     const s = setup();
     s.run.mockResolvedValueOnce(null);

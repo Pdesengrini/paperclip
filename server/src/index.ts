@@ -23,6 +23,7 @@ import { registerRunEvidenceMigrationWork } from "./services/run-evidence-migrat
 import { registerSkillVersionRetentionWork } from "./services/skill-version-retention-work.js";
 import { registerDatabaseBackupWork } from "./services/database-backup-work.js";
 import {
+  DEFAULT_REFUSED_BACKUP_RETRY_MS,
   computeFirstScheduledBackupDelayMs,
   findInterruptedServerBackups,
   findLatestServerBackup,
@@ -139,6 +140,7 @@ import {
   closeCheckpointDb,
   closeFileStorageDb,
   closeDedicatedDbConnections,
+  BackupGuardError,
 } from "@paperclipai/db";
 import detectPort from "detect-port";
 import { createApp } from "./app.js";
@@ -2141,6 +2143,26 @@ async function startServerWithDatabaseTeardown(
     trackHeartbeatSchedulerWork(startupTimeline.background("database_backups", () => registerDatabaseBackupWork(deliveryWork, {
       intervalMs: backupIntervalMs,
       run: () => runServerDatabaseBackup("scheduled"),
+      // Free space on a busy host can come back within the hour, so a backup
+      // the disk-space preflight refused retries hourly, not after a full
+      // interval. A dump that started and was aborted keeps the interval.
+      retryDelayAfterError: error => {
+        const refusal = error instanceof BackupGuardError ? error.preflight : null;
+        if (!refusal) return null;
+        const retryDelayMs = Math.min(DEFAULT_REFUSED_BACKUP_RETRY_MS, backupIntervalMs);
+        logger.warn(
+          {
+            freeBytes: refusal.freeBytes,
+            requiredBytes: refusal.requiredBytes,
+            databaseBytes: refusal.databaseBytes,
+            backupDir: config.databaseBackupDir,
+            retryAt: new Date(Date.now() + retryDelayMs).toISOString(),
+            retryDelayMinutes: Math.round(retryDelayMs / 60_000),
+          },
+          "Automatic database backup refused before start; retrying before the next interval",
+        );
+        return retryDelayMs;
+      },
       resolveFirstRunAt: async () => {
         let latestBackup: Awaited<ReturnType<typeof findLatestServerBackup>> = null;
         let interrupted: Awaited<ReturnType<typeof findInterruptedServerBackups>> = { count: 0, newestMtimeMs: null };

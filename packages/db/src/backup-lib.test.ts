@@ -4,7 +4,7 @@ import path from "node:path";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { afterEach, describe, expect, it } from "vitest";
 import postgres from "postgres";
-import { createBufferedTextFileWriter, runDatabaseBackup, runDatabaseRestore } from "./backup-lib.js";
+import { BackupGuardError, createBufferedTextFileWriter, runDatabaseBackup, runDatabaseRestore } from "./backup-lib.js";
 import { ensurePostgresDatabase } from "./client.js";
 import {
   EMBEDDED_POSTGRES_TEST_TIMEOUT_MS,
@@ -80,13 +80,22 @@ describeEmbeddedPostgres("runDatabaseBackup", () => {
     const connectionString = await createTempDatabase();
     const backupDir = createTempDir("paperclip-db-preflight-");
 
-    await expect(runDatabaseBackup({
+    const refusal = runDatabaseBackup({
       connectionString,
       backupDir,
       retention: { dailyDays: 7, weeklyWeeks: 4, monthlyMonths: 1 },
       backupEngine: "javascript",
       freeSpaceBytes: async () => 1024,
-    })).rejects.toThrow(/Refusing to start backup/);
+    });
+    await expect(refusal).rejects.toThrow(/Refusing to start backup/);
+    const error = await refusal.catch((err: unknown) => err);
+    expect(error).toBeInstanceOf(BackupGuardError);
+    expect((error as BackupGuardError).preflight).toMatchObject({
+      freeBytes: 1024,
+      requiredBytes: expect.any(Number),
+      databaseBytes: expect.any(Number),
+    });
+    expect((error as BackupGuardError).preflight!.requiredBytes).toBeGreaterThan(1024);
     expect(fs.readdirSync(backupDir)).toEqual([]);
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
 
@@ -154,7 +163,7 @@ describeEmbeddedPostgres("runDatabaseBackup", () => {
       await source.end();
     }
 
-    await expect(runDatabaseBackup({
+    const aborted = runDatabaseBackup({
       connectionString,
       backupDir,
       retention: { dailyDays: 7, weeklyWeeks: 4, monthlyMonths: 1 },
@@ -162,7 +171,12 @@ describeEmbeddedPostgres("runDatabaseBackup", () => {
       maxOutputBytes: 0,
       guardCheckIntervalMs: 5,
       freeSpaceBytes: async () => 10 * 1024 * 1024 * 1024,
-    })).rejects.toThrow(/Database backup aborted/);
+    });
+    await expect(aborted).rejects.toThrow(/Database backup aborted/);
+    // An abort mid-dump is not a preflight refusal, so it keeps the full interval.
+    const error = await aborted.catch((err: unknown) => err);
+    expect(error).toBeInstanceOf(BackupGuardError);
+    expect((error as BackupGuardError).preflight).toBeNull();
     expect(fs.readdirSync(backupDir).filter((name) => name.startsWith("paperclip-"))).toEqual([]);
   }, EMBEDDED_POSTGRES_TEST_TIMEOUT_MS);
 

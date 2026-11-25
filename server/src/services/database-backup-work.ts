@@ -11,6 +11,10 @@ export function registerDatabaseBackupWork(
     // than the interval cannot starve backups. Resolved off the startup path;
     // the startup-relative deadline stands until it settles, and on null/error.
     resolveFirstRunAt?: () => Promise<number | null>;
+    // A run refused before it started (the disk-space preflight) retries after
+    // the returned delay instead of a full interval, until a run is accepted.
+    // Return null for a dump that started and failed: it keeps the interval.
+    retryDelayAfterError?: (error: unknown) => number | null;
   },
 ) {
   const { intervalMs } = options;
@@ -25,12 +29,16 @@ export function registerDatabaseBackupWork(
     nextRunAt: () => nextAt,
     run: async () => {
       if (Date.now() < nextAt) return;
+      let retryDelayMs: number | null = null;
       try {
         await options.run();
+      } catch (error) {
+        retryDelayMs = options.retryDelayAfterError?.(error) ?? null;
+        throw error;
       } finally {
-
-
-        nextAt += Math.max(1, Math.floor((Date.now() - nextAt) / intervalMs) + 1) * intervalMs;
+        const regularAt = nextAt + Math.max(1, Math.floor((Date.now() - nextAt) / intervalMs) + 1) * intervalMs;
+        // An accepted retry becomes the anchor; a retry never waits past the regular slot.
+        nextAt = retryDelayMs === null ? regularAt : Math.min(regularAt, Date.now() + Math.max(1, retryDelayMs));
       }
     },
   });

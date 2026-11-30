@@ -31,7 +31,7 @@ import { executionBlockerPredicate, getExecutionBlocker, hasPendingRunCleanup, n
 import { buildExecutionContinuation } from "./execution-continuation.js";
 import { adapterExecutionControls } from "./adapter-execution-control.js";
 import { persistActivity } from "./activity-log.js";
-import { activeIssueInteractionCondition } from "./issue-question-context.js";
+import { activeIssueInteractionCondition, deferrableInteractionCondition } from "./issue-question-context.js";
 
 import { historicalAdapterType, isConversationAdapter } from "./conversation-continuation.js";
 import { queuedCommentIdsFromWakePayload } from "./issue-queued-comment-queue.js";
@@ -136,11 +136,19 @@ export async function undeliveredLegacyUserCommentIds(
   return commentIds.filter(id => valid.has(id) && !firstTurn.has(id) && !historyRead.has(id));
 }
 
-function continuationDecisionHolds(companyId: string, wait: { issueId: SQL; actorId: SQL; taskRetrySourceRunId: SQL }) {
+/**
+ * `messageAt` is when the person wrote the message this wait carries (null for
+ * a Retry). A card the person may defer that was already open when they wrote
+ * does not hold that message: writing instead of answering continues the
+ * discussion, and the card stays open (COR-6210). Governed requests and cards
+ * asked after the message still hold it.
+ */
+function continuationDecisionHolds(companyId: string, wait: { issueId: SQL; actorId: SQL; taskRetrySourceRunId: SQL; messageAt: SQL }) {
   return sql<boolean>`(exists (select 1 from ${issueThreadInteractions}
       where ${issueThreadInteractions.companyId} = ${companyId} and ${issueThreadInteractions.issueId} = ${wait.issueId}
         and ${issueThreadInteractions.status} = 'pending'
         and ${activeIssueInteractionCondition({ responsibleUser: wait.actorId })}
+        and not coalesce(${issueThreadInteractions.createdAt} < ${wait.messageAt} and ${deferrableInteractionCondition()}, false)
         and (${wait.taskRetrySourceRunId} is null or (not (${issueThreadInteractions.kind} in ('ask_user_questions', 'connection_intent')
           and not (${issueThreadInteractions.payload} ?| array['toolAction', 'secretProposal', 'connectionAuthorization'])
           and coalesce(${issueThreadInteractions.payload} #>> '{target,type}', '') <> 'issue_document')
@@ -154,24 +162,26 @@ function continuationDecisionHolds(companyId: string, wait: { issueId: SQL; acto
 }
 
 export async function hasPendingContinuationDecision(db: Db, input: {
-  companyId: string; issueId: string; actorId: string; taskRetrySourceRunId?: string | null;
+  companyId: string; issueId: string; actorId: string; taskRetrySourceRunId?: string | null; messageAt?: Date | null;
 }): Promise<boolean> {
   const [row] = await db.execute<{ holds: boolean }>(sql`select ${continuationDecisionHolds(input.companyId, {
     issueId: sql`${input.issueId}::uuid`, actorId: sql`${input.actorId}::text`,
     taskRetrySourceRunId: sql`${input.taskRetrySourceRunId ?? null}::text`,
+    messageAt: sql`${input.messageAt?.toISOString() ?? null}::timestamptz`,
   })} as holds`);
   return row?.holds === true;
 }
 
 export async function pendingContinuationDecisionWaits(db: Db, companyId: string,
-  waits: Array<{ id: string; issueId: string; actorId: string; taskRetrySourceRunId: string | null }>): Promise<Set<string>> {
+  waits: Array<{ id: string; issueId: string; actorId: string; taskRetrySourceRunId: string | null; messageAt?: Date | string | null }>): Promise<Set<string>> {
   if (!waits.length) return new Set();
   const rows = await db.execute<{ id: string }>(sql`select held.id from unnest(
       ${sql.param(waits.map(wait => wait.id))}::text[], ${sql.param(waits.map(wait => wait.issueId))}::uuid[],
-      ${sql.param(waits.map(wait => wait.actorId))}::text[], ${sql.param(waits.map(wait => wait.taskRetrySourceRunId))}::text[])
-      as held(id, issue_id, actor_id, source_run_id)
+      ${sql.param(waits.map(wait => wait.actorId))}::text[], ${sql.param(waits.map(wait => wait.taskRetrySourceRunId))}::text[],
+      ${sql.param(waits.map(wait => wait.messageAt instanceof Date ? wait.messageAt.toISOString() : wait.messageAt ?? null))}::text[])
+      as held(id, issue_id, actor_id, source_run_id, message_at)
     where ${continuationDecisionHolds(companyId, { issueId: sql`held.issue_id`, actorId: sql`held.actor_id`,
-      taskRetrySourceRunId: sql`held.source_run_id` })}`);
+      taskRetrySourceRunId: sql`held.source_run_id`, messageAt: sql`held.message_at::timestamptz` })}`);
   return new Set(rows.map(row => row.id));
 }
 
@@ -359,7 +369,7 @@ export async function admitExplicitNativeContinuation(input: {
   if (!sourceChecks.length && !nativeQueuedSend) return null;
   if (blocker && blocker.recoveryActionId === null) return null;
   if (await hasPendingContinuationDecision(db, { companyId, issueId, actorId,
-    taskRetrySourceRunId: taskRetry?.sourceRunId ?? null }))
+    taskRetrySourceRunId: taskRetry?.sourceRunId ?? null, messageAt: comment?.createdAt ?? null }))
     return blocked("decision_pending", "A pending approval or question must be resolved before this message can start.");
   if (!sourceChecks.length) return null;
 

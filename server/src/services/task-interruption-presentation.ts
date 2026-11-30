@@ -5,7 +5,7 @@ import { boundSetupCommandFailure, readSetupCommandFailure } from "./workspace-s
 import { and, desc, eq, inArray, isNull, not, notInArray, sql, type SQL } from "drizzle-orm";
 import { unidentifiedLocalLaunchRefusals } from "./native-local-process-stop.js";
 import { nativeSessionCleanupBlock } from "../vendor/paperclip-runner/index.js";
-import { agents, agentWakeupRequests, approvals, chatActions, companies, environmentLeases, heartbeatRuns, issueApprovals, issueRecoveryActions,
+import { agents, agentWakeupRequests, approvals, chatActions, companies, environmentLeases, heartbeatRuns, issueApprovals, issueComments, issueRecoveryActions,
   issues, issueTreeHoldMembers, issueTreeHolds, nativeRunFinalizations, projects, statusDecisions, type Db } from "@paperclipai/db";
 import { NATIVE_AGENT_BLOCKER_HANDOFF_CODE } from "./native-runtime/native-agent-blocker.js";
 import { unionAll } from "drizzle-orm/pg-core";
@@ -153,6 +153,8 @@ export const UNPRICED_USAGE_WAIT = "accounting.unpriced_usage";
 const unpricedUsageWait = (reason: SQL, message: SQL) =>
   sql<string | null>`case when ${reason} = 'budget.blocked' and ${message} like '%recorded usage has no reliable price%'
     then ${UNPRICED_USAGE_WAIT} else ${reason} end`;
+
+const MESSAGE_DECISION_WAIT = "Your message is saved. It starts when the open request on this task is answered.";
 
 // Persisted wait messages can contain diagnostics. Ordinary task views expose
 // only these stable categories, never arbitrary payloads or source identifiers.
@@ -397,6 +399,12 @@ function projectTaskInterruptionState(issue: ProjectionIssue, input: ProjectionS
       canRetry: heldRetryOffersRetry(reason, input.cleanupSettling), retryWait: { reason,
       message: retryWaitMessages[reason] ?? "Retry is waiting for execution checks. Your message is saved." } };
   }
+  // A message saved behind a request still open on the task names that wait,
+  // instead of a failed attempt with no control. Answering the request starts
+  // the message; no Retry is needed (COR-6210).
+  if (wait && !wait.sourceRunId && wait.executionWaitReason === "decision_pending")
+    return { ...base, intentId: wait.id, state: "working", canRetry: false,
+      retryWait: { reason: "decision_pending", message: MESSAGE_DECISION_WAIT } };
   const queuedDuringRun = Boolean(wait && run.status === "succeeded" && (["todo", "in_progress", "in_review"].includes(issue.status)
       || (issue.status === "blocked" && input.waitingOnOpenSubtasks && !wait.sourceRunId && wait.queuedComment)) && run.finishedAt && wait.requestedAt.getTime() <= run.finishedAt.getTime()
     && now - run.finishedAt.getTime() < QUEUED_INPUT_DISPATCH_GRACE_MS);
@@ -558,6 +566,11 @@ export async function taskInterruptionPresentations(db: Db, companyId: string, i
       sourceRunId: boundedJsonString(sql`${agentWakeupRequests.payload}#>'{taskRetry,sourceRunId}'`, 160),
       executionWaitReason: boundedJsonString(sql`to_jsonb(${unpricedUsageWait(sql`${agentWakeupRequests.payload}#>>'{executionWait,reason}'`,
         sql`${agentWakeupRequests.payload}#>>'{executionWait,message}'`)})`, 80),
+      // When the person wrote the saved message: admission compares open cards with it.
+      messageAt: sql<string | null>`(select ${issueComments.createdAt}::text from ${issueComments}
+        where ${issueComments.companyId} = ${agentWakeupRequests.companyId} and ${issueComments.issueId}::text = ${wakeIssue}
+          and ${issueComments.id}::text = coalesce(${agentWakeupRequests.payload}->>'commentId',
+            ${agentWakeupRequests.payload}#>>'{_paperclipWakeContext,wakeCommentId}'))`,
       preparationStatus: chatActions.status, preparationRetryAt: chatActionDeadline("failed_run_retry"),
       preparationUpdatedAt: chatActions.updatedAt,
       queuedComment: sql<boolean>`coalesce(jsonb_typeof(${agentWakeupRequests.payload}->'commentId') = 'string'
@@ -752,7 +765,8 @@ export async function taskInterruptionPresentations(db: Db, companyId: string, i
   if (decisionWaits.length) {
     const { pendingContinuationDecisionWaits } = await import("./explicit-native-continuation.js");
     const held = await pendingContinuationDecisionWaits(db, companyId, decisionWaits.flatMap(wait => wait.requestedByActorId
-      ? [{ id: wait.id, issueId: wait.issueId, actorId: wait.requestedByActorId, taskRetrySourceRunId: wait.sourceRunId }] : []));
+      ? [{ id: wait.id, issueId: wait.issueId, actorId: wait.requestedByActorId, taskRetrySourceRunId: wait.sourceRunId,
+        messageAt: wait.sourceRunId ? null : wait.messageAt }] : []));
     for (const wait of decisionWaits) if (!held.has(wait.id)) wait.executionWaitReason = null;
   }
   const retryWaitMap = byIssue(currentWaits.filter(wait => wait.sourceRunId));

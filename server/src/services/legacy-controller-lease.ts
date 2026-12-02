@@ -8,6 +8,7 @@ import {
   currentControllerProcessStamp,
   readControllerProcess,
 } from "./controller-process-identity.js";
+import { hostSleepGuard, type HostSleepGuard } from "./host-sleep-guard.js";
 import { proveOwnerGone, type LocalOwnerStamp, type OwnerProof } from "./owner-proof.js";
 import type { InProgressRecord, SettleOutcome } from "./recovery/ownership-registry.js";
 
@@ -350,15 +351,19 @@ export async function revokeExpiredLegacyController(db: Db, run: Run): Promise<b
 }
 
 /** Abort the adapter if the controller cannot renew. Bound each check by the
- * lease duration even when the database connection never settles. */
+ * lease duration even when the database connection never settles. Every
+ * watched run, native too, holds the host awake until stop(): a host that
+ * idle-sleeps past the lease wakes every live run to an expired lease. */
 export function watchLegacyControllerLease(
   db: Db,
   run: Run,
   controller: AbortController,
-  { renewalStatementTimeoutMs = LEGACY_CONTROLLER_RENEWAL_STATEMENT_TIMEOUT_MS } = {},
+  { renewalStatementTimeoutMs = LEGACY_CONTROLLER_RENEWAL_STATEMENT_TIMEOUT_MS,
+    sleepGuard = hostSleepGuard }: { renewalStatementTimeoutMs?: number; sleepGuard?: Pick<HostSleepGuard, "hold"> } = {},
 ) {
+  const releaseHost = sleepGuard.hold();
   if (run.runtimeMode === "native" || !run.controllerBootId) {
-    return { stop() {}, async assertOwned(_stage?: "dispatching") {} };
+    return { stop: releaseHost, async assertOwned(_stage?: "dispatching") {} };
   }
   let stopped = false;
   let pending = false;
@@ -462,5 +467,5 @@ export function watchLegacyControllerLease(
   // this boot still holds on a running row, so a lease that lapsed and was
   // revoked, reaped or taken over is still lost.
   if (initialRemainingMs < LEGACY_CONTROLLER_LEASE_MS - LEGACY_CONTROLLER_RENEW_MS) tick();
-  return { assertOwned, stop() { stopped = true; clearInterval(timer); clearTimeout(deadline); } };
+  return { assertOwned, stop() { stopped = true; clearInterval(timer); clearTimeout(deadline); releaseHost(); } };
 }

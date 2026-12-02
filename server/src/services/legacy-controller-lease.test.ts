@@ -645,6 +645,58 @@ describe("legacy controller lease loss attribution", () => {
     } finally { watch.stop(); vi.useRealTimers(); }
   });
 
+  // COR-6296: a host on `pmset sleep 1` idle-sleeps for minutes between
+  // powernap DarkWakes. Nothing runs while it sleeps, but the wall clock that
+  // dates the lease (clock_timestamp()) keeps moving, so a live controller
+  // wakes to an expired lease. Sleep happens only when no assertion is held.
+  function sleepyHost() {
+    let assertions = 0;
+    return {
+      guard: { hold: () => { assertions += 1; let held = true; return () => { if (held) { held = false; assertions -= 1; } }; } },
+      assertions: () => assertions,
+      async idle(ms: number) {
+        if (assertions === 0) vi.setSystemTime(Date.now() + ms);
+        else await vi.advanceTimersByTimeAsync(ms);
+      },
+    };
+  }
+  // A lease row dated by the wall clock: a renewal extends only an unexpired lease.
+  function wallClockLeaseDb() {
+    let expiresAt = Date.now() + LEGACY_CONTROLLER_LEASE_MS;
+    return fakeRenewalDb(async () => {
+      if (Date.now() >= expiresAt) return [];
+      expiresAt = Date.now() + LEGACY_CONTROLLER_LEASE_MS;
+      return [{ id: "run" }];
+    });
+  }
+
+  it("keeps a live controller's lease through a host idle-sleep window", async () => {
+    vi.useFakeTimers();
+    const host = sleepyHost();
+    const controller = new AbortController();
+    const watch = watchLegacyControllerLease(wallClockLeaseDb(), watchedRun(LEGACY_CONTROLLER_LEASE_MS), controller,
+      { sleepGuard: host.guard });
+    try {
+      await vi.advanceTimersByTimeAsync(LEGACY_CONTROLLER_RENEW_MS + 1);
+      // The 18:20:29Z sleep that cost run 855b88f5 its lease lasted 185 s.
+      await host.idle(185_000);
+      await vi.advanceTimersByTimeAsync(LEGACY_CONTROLLER_LEASE_MS);
+      expect(controller.signal.reason?.leaseLossCause).toBeUndefined();
+      expect(controller.signal.aborted).toBe(false);
+    } finally { watch.stop(); vi.useRealTimers(); }
+    expect(host.assertions()).toBe(0);
+  });
+
+  it("holds the host awake for native runs too, and releases once on stop", () => {
+    const host = sleepyHost();
+    const watch = watchLegacyControllerLease(fakeRenewalDb(async () => []),
+      { ...watchedRun(LEGACY_CONTROLLER_LEASE_MS), runtimeMode: "native" }, new AbortController(), { sleepGuard: host.guard });
+    expect(host.assertions()).toBe(1);
+    watch.stop();
+    watch.stop();
+    expect(host.assertions()).toBe(0);
+  });
+
   it("records how late the deadline ran when the event loop was blocked", async () => {
     const idleDb = fakeRenewalDb(() => new Promise(() => {}));
     const controller = new AbortController();

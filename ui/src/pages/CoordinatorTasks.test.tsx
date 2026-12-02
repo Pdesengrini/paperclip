@@ -125,6 +125,21 @@ describe("Coordinator tasks using the proposed table", () => {
     expect(mocks.list).toHaveBeenCalledWith("company", expect.objectContaining({ projection: "index", ids: [parent.id] }), expect.anything());
     expect(mocks.list).toHaveBeenCalledWith("company", expect.objectContaining({ projection: "index", ids: [grandparent.id] }), expect.anything());
   });
+  it("Created by me asks the server for the user's own tasks in one page and keeps the view through a status filter", async () => {
+    const done = createIssue({ id: "mine-done", companyId: "company", parentId: null, createdByUserId: "person", status: "done" });
+    const running = createIssue({ id: "mine-running", companyId: "company", parentId: null, createdByUserId: "person", status: "in_progress" });
+    const other = createIssue({ id: "other-running", companyId: "company", parentId: null, createdByUserId: "other", status: "in_progress" });
+    mocks.list.mockImplementation(async (_company, filters) => filters.createdByUserId === "me" ? [running, done] : [running, done, other]);
+    await mount("/issues?view=created&sortField=created&sortDir=desc");
+    expect(mocks.list).toHaveBeenCalledWith("company", expect.objectContaining({
+      createdByUserId: "me", limit: 1000, sortField: "created", sortDir: "desc", projection: "index",
+    }), expect.anything());
+    expect([...host.querySelectorAll("[data-task-id]")].map(row => row.getAttribute("data-task-id"))).toEqual([running.id, done.id]);
+    flushSync(() => [...host.querySelectorAll("button")].find(button => button.textContent === "In progress only")!.click());
+    await vi.waitFor(() => expect(host.querySelector("output")?.textContent).toContain("status=in_progress"));
+    expect(host.querySelector("output")?.textContent).toContain("view=created");
+    expect([...host.querySelectorAll("[data-task-id]")].map(row => row.getAttribute("data-task-id"))).toEqual([running.id]);
+  });
   it("queries the server's unread set and does not mark every task unread", async () => {
     const unread = createIssue({ id: "unread", companyId: "company", parentId: null });
     const read = createIssue({ id: "read", companyId: "company", parentId: null });

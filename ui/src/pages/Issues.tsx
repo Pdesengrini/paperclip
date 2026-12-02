@@ -38,6 +38,7 @@ import {
   resolveInitialTaskView,
   saveLastTaskView,
   taskView,
+  taskViewPath,
   type TaskViewKey,
 } from "../lib/task-views";
 import { useUpdateIssueMutation } from "../hooks/useUpdateIssueMutation";
@@ -141,7 +142,7 @@ function StreamlinedTasks() {
     saveLastTaskView(next);
     // A view switch starts clean: the previous view's search and filters are
     // its own, not the new view's.
-    navigate(`/issues?${TASK_VIEW_PARAM}=${next}`);
+    navigate(taskViewPath(next));
   }, [navigate]);
 
   const viewsMenu = (
@@ -166,13 +167,14 @@ function StreamlinedTasks() {
     );
   }
 
-  return <OrganizationIssues toolbarContext={viewsMenu} initialStatuses={definition.statuses} />;
+  return <OrganizationIssues toolbarContext={viewsMenu} initialStatuses={definition.statuses} createdByMe={definition.createdByMe} />;
 }
 
 function OrganizationIssues({
   toolbarContext,
   initialStatuses,
-}: { toolbarContext?: ReactNode; initialStatuses?: string[] } = {}) {
+  createdByMe = false,
+}: { toolbarContext?: ReactNode; initialStatuses?: string[]; createdByMe?: boolean } = {}) {
   const { enabled: streamlinedUiEnabled } = useStreamlinedUiEnabled();
   const issuesPresentation = resolveIssuesPresentation(streamlinedUiEnabled);
   const { selectedCompanyId } = useCompany();
@@ -207,6 +209,7 @@ function OrganizationIssues({
   const routineTasksOnly = searchParams.get("originKind") === "routine_execution";
   const includeAgentCreatedTasks = showAgentCreatedTasks || routineTasksOnly;
   const originKind = routineTasksOnly ? "routine_execution" : undefined;
+  const createdByUserId = createdByMe ? "me" : undefined;
   const handleRoutineTasksOnlyChange = useCallback((checked: boolean) => {
     setSearchParams(current => {
       const next = new URLSearchParams(current);
@@ -286,6 +289,8 @@ function OrganizationIssues({
       "with-routine-executions",
       includeAgentCreatedTasks,
       originKind,
+      "created-by",
+      createdByUserId ?? "__all__",
       "infinite",
       issuePageSize,
       serverSortField,
@@ -299,6 +304,7 @@ function OrganizationIssues({
       includeRoutineExecutions: true,
       includeAgentCreatedTasks,
       originKind,
+      createdByUserId,
       limit: issuePageSize,
       offset: pageParam,
       sortField: serverSortField,
@@ -371,7 +377,7 @@ function OrganizationIssues({
       hasMoreIssues={hasMoreServerIssues}
       onLoadMoreIssues={loadMoreServerIssues}
       onUpdateIssue={(id, data) => updateIssue.mutate({ id, data })}
-      searchFilters={participantAgentId || workspaceIdFilter || originKind || includeBlockedBy ? { participantAgentId, workspaceId: workspaceIdFilter, originKind, ...(includeBlockedBy ? { includeBlockedBy: true } : {}) } : undefined}
+      searchFilters={participantAgentId || workspaceIdFilter || originKind || createdByUserId || includeBlockedBy ? { participantAgentId, workspaceId: workspaceIdFilter, originKind, createdByUserId, ...(includeBlockedBy ? { includeBlockedBy: true } : {}) } : undefined}
     />
   );
 }

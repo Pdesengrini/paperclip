@@ -21,8 +21,9 @@ describe("task views registry (PAP-670)", () => {
   it("routes My-work views to the inbox surface with a tab, and organization views to the task list with statuses", () => {
     const [myWork, organization] = TASK_VIEW_GROUPS;
 
-    expect(myWork.views.map((view) => view.inboxTab)).toEqual(["mine", "unread", "blocked", "recent", "all"]);
-    for (const view of myWork.views) {
+    const inboxViews = myWork.views.filter((view) => !view.createdByMe);
+    expect(inboxViews.map((view) => view.inboxTab)).toEqual(["mine", "unread", "blocked", "recent", "all"]);
+    for (const view of inboxViews) {
       expect(view.surface).toBe("inbox");
       expect(view.statuses).toBeUndefined();
     }
@@ -67,6 +68,16 @@ describe("task views registry (PAP-670)", () => {
 
   it("addresses views on the Tasks route", () => {
     expect(taskViewPath("everything")).toBe("/issues?view=everything");
+  });
+
+  it("Created by me is a My-work view on the task list: every status, the user's own tasks, newest first", () => {
+    const view = taskView("created");
+    expect(TASK_VIEW_GROUPS[0]!.views.map((entry) => entry.key)).toContain("created");
+    expect(view).toMatchObject({ surface: "issues", statuses: [], createdByMe: true });
+    expect(view.inboxTab).toBeUndefined();
+    expect(taskViewPath("created")).toBe("/issues?view=created&sortField=created&sortDir=desc");
+    expect(resolveInitialTaskView("created", true, "mine")).toBe("created");
+    expect(TASK_VIEW_KEYS.filter((key) => taskView(key).createdByMe)).toEqual(["created"]);
   });
 });
 

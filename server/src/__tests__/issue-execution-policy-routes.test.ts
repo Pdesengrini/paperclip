@@ -79,6 +79,12 @@ const mockRecordAgentSelfHandoff = vi.hoisted(() => vi.fn(async () => true));
 
 function registerModuleMocks() {
   vi.doMock("../services/agent-self-handoff.js", () => ({ recordAgentSelfHandoff: mockRecordAgentSelfHandoff }));
+  // The route checks a reassignment's rules before it stops the run (COR-6211);
+  // the service it calls queries the database, which these route tests stub.
+  vi.doMock("../services/issues.js", async (importOriginal) => ({
+    ...await importOriginal<typeof import("../services/issues.js")>(),
+    assertIssueReassignmentAllowed: async () => undefined,
+  }));
   vi.doMock("../services/queued-interaction-response.js", () => ({
     hasQueuedInteractionResponse: vi.fn(async () => false),
   }));

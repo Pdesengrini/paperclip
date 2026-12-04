@@ -529,8 +529,8 @@ const support = external ? { supported: true } : await getEmbeddedPostgresTestSu
     try {
       expect(await heartbeatService(db).stopInvocationsForAgents([agent.id], "Agent lifecycle stop requested")).toBe(true);
     } finally { stop.restore(); }
-    // The only full-row read left is the cancellation lookup, which is limited to cancellable statuses.
-    expect(stop.selections.filter(readsRunPayload)).toHaveLength(1);
+    // v2026.1202.0 narrowed the heartbeat stop path too, so it reads no run payload either.
+    expect(stop.selections.filter(readsRunPayload)).toEqual([]);
   });
 
   it("loads a full run row only for the cancelled run that needs deeper stop evidence", async () => {

@@ -1247,7 +1247,8 @@ describe("startServer feedback export wiring", () => {
       expect(registration).toBeDefined();
       // No prior dump: the first run is the startup catch-up, well before one interval.
       await vi.waitFor(() => expect(registration![1].nextRunAt!()).toBeLessThan(Date.now() + 60 * 60_000));
-      const dueAt = registration![1].nextRunAt!();
+      // nextRunAt() is nullable upstream (no run due); the catch-up above proved one is due.
+      const dueAt = registration![1].nextRunAt!()!;
       nowSpy.mockReturnValue(dueAt);
       await expect(registration![1].run(new AbortController().signal)).rejects.toThrow("Refusing to start backup");
       expect(runDatabaseBackup).toHaveBeenCalledOnce();

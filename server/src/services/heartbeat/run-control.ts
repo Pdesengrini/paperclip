@@ -1,4 +1,4 @@
-import { writeDeferredExecutionWait } from "../deferred-execution-wait.js";
+import { DECISION_RELEASED_AT_KEY, writeDeferredExecutionWait } from "../deferred-execution-wait.js";
 import type { DeferredReceiptRecoveryOptions } from "../deferred-execution-notifications.js";
 import { observeStoppedWorkspaceRecovery } from "../workspace-recovery.js";
 import { notifyScheduledRetryCancellation } from "../scheduled-retry-cancellation-notifications.js";
@@ -964,6 +964,12 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         scope.onError?.(err); logger.warn({ err, requestId: retry.id }, "Task retry dispatch deferred");
       });
     }
+    // A decision release drops the request's wait so other resumes see it as
+    // ready. On a task with an execution blocker only this scan admits saved
+    // input, so a just-released request is taken now instead of being lost.
+    const released = sql`${agentWakeupRequests.payload}->'executionWait' is null
+      and ${agentWakeupRequests.payload}->(${DECISION_RELEASED_AT_KEY}::text) is not null`;
+    const due = () => or(released, lte(agentWakeupRequests.updatedAt, new Date(Date.now() - 30_000)));
     const waits = await db.select({ wake: agentWakeupRequests })
       .from(agentWakeupRequests)
       .innerJoin(issues, and(eq(issues.companyId, agentWakeupRequests.companyId),
@@ -977,9 +983,9 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
         executionBlockerPredicate(),
       ))), eq(agentWakeupRequests.status, "deferred_issue_execution"),
         eq(agentWakeupRequests.requestedByActorType, "user"),
-        sql`${agentWakeupRequests.payload}->'executionWait' is not null`,
+        or(sql`${agentWakeupRequests.payload}->'executionWait' is not null`, released),
         sql`${agentWakeupRequests.payload}->'queuedCommentInterrupt' is null`,
-        lte(agentWakeupRequests.updatedAt, new Date(Date.now() - 30_000)),
+        due(),
         notInArray(issues.status, ["done", "cancelled"])))
       .orderBy(asc(agentWakeupRequests.updatedAt)).limit(50);
     const seen = new Set<string>();
@@ -989,10 +995,16 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       seen.add(issueId);
       // Advance the cursor even for invalid evidence so one damaged task cannot
       // starve later requests in this bounded scan. Preserve concurrent edits.
-      const [claimed] = await db.update(agentWakeupRequests).set({ updatedAt: new Date() }).where(and(
+      // A released request goes back to the ordinary execution wait, so a
+      // refusal below cannot make it skip the cooldown on every scan.
+      const [claimed] = await db.update(agentWakeupRequests).set({ updatedAt: new Date(),
+        payload: sql`case when ${released} then (${agentWakeupRequests.payload} - ${DECISION_RELEASED_AT_KEY}::text)
+          || jsonb_build_object('executionWait', jsonb_build_object('reason', 'execution_recovery',
+            'message', 'Waiting for execution recovery. Your message is saved.'))
+          else ${agentWakeupRequests.payload} end` }).where(and(
         eq(agentWakeupRequests.id, wake.id), eq(agentWakeupRequests.companyId, wake.companyId),
         eq(agentWakeupRequests.status, "deferred_issue_execution"),
-        lte(agentWakeupRequests.updatedAt, new Date(Date.now() - 30_000)),
+        due(),
       )).returning({ id: agentWakeupRequests.id });
       if (!claimed) continue;
       // Match normal admission's deterministic current blocker selection. An
@@ -1002,6 +1014,16 @@ export function createHeartbeatRunControl(db: Db, dependencies: HeartbeatRunCont
       if (!sourceId || !isUuidLike(sourceId)) continue;
       const run = await getRunExecutionWait(wake.companyId, sourceId);
       if (!run || run.companyId !== wake.companyId || run.agentId !== wake.agentId) continue;
+      // Ordinary admission parked this message only for the decision; send it
+      // back there. It re-applies every gate, including the stop boundary.
+      const releasedPayload = parseObject(wake.payload);
+      if (!releasedPayload.executionWait && releasedPayload[DECISION_RELEASED_AT_KEY]) {
+        await resumeSavedComments(wake.companyId, wake.id).catch(err => {
+          scope.onError?.(err);
+          logger.warn({ err, requestId: wake.id }, "failed to resume saved input after its decision was released");
+        });
+        continue;
+      }
       if (canContinueCancelledRun(run)) {
         await resumeSavedComments(wake.companyId, wake.id).catch(err => {
           scope.onError?.(err);

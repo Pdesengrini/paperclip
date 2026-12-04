@@ -8,6 +8,7 @@ import { afterAll, beforeAll, describe, expect, it } from "vitest";
 import { startEmbeddedPostgresTestDatabase } from "../__tests__/helpers/embedded-postgres.js";
 import { getExecutionBlocker } from "./execution-blocker.js";
 import { heartbeatService } from "./heartbeat.js";
+import { issueThreadInteractionService } from "./issue-thread-interactions.js";
 import { taskInterruptionPresentation } from "./task-interruption-presentation.js";
 
 /**
@@ -28,7 +29,8 @@ describe("a person's message on a task with an old stopped-recovery hold", () =>
   });
   afterAll(async () => { await temporary?.cleanup(); });
 
-  async function seed(gate: "none" | "old_card" | "new_card" | "approval") {
+  async function seed(gate: "none" | "old_card" | "new_card" | "approval", times = {
+    commentAt: new Date("2026-11-30T02:41:44Z"), newCardAt: new Date("2026-11-30T02:50:00Z") }) {
     const companyId = randomUUID(), agentId = randomUUID(), issueId = randomUUID();
     const sourceRunId = randomUUID(), commentId = randomUUID();
     await db.insert(companies).values({ id: companyId, name: "Stale hold", issuePrefix: `S${companyId.slice(0, 6)}` });
@@ -50,11 +52,11 @@ describe("a person's message on a task with an old stopped-recovery hold", () =>
       evidence: { runId: sourceRunId, automaticRecovery: { replay: "blocked", actionOutcome: "unknown" },
         freshContinuationCheck: { kind: "person_owned", reason: "question_pending", checks: 24 } } });
     await db.insert(issueComments).values({ id: commentId, companyId, issueId, authorType: "user", authorUserId: "board",
-      body: "Any problem with the system? I'm not getting answers.", createdAt: new Date("2026-11-30T02:41:44Z") });
+      body: "Any problem with the system? I'm not getting answers.", createdAt: times.commentAt });
     if (gate === "new_card") await db.insert(issueThreadInteractions).values({ companyId, issueId, createdByAgentId: agentId,
       kind: "request_confirmation", status: "pending", continuationPolicy: "wake_assignee",
       payload: { version: 1, prompt: "Asked after the message", supersedeOnUserComment: false } as never,
-      createdAt: new Date("2026-11-30T02:50:00Z") });
+      createdAt: times.newCardAt });
     if (gate === "approval") {
       const [approval] = await db.insert(approvals).values({ companyId, type: "hire_agent", status: "pending", payload: {} }).returning();
       await db.insert(issueApprovals).values({ companyId, issueId, approvalId: approval!.id });
@@ -94,5 +96,33 @@ describe("a person's message on a task with an old stopped-recovery hold", () =>
     if (gate === "approval") expect(presentation).toMatchObject({ responsibility: "user", state: "waiting_for_user", userAction: "approval" });
     else expect(presentation).toMatchObject({ canRetry: false,
       retryWait: { reason: "decision_pending", message: expect.stringContaining("Your message is saved") } });
+  });
+
+  async function withdrawHoldingCard(f: Awaited<ReturnType<typeof seed>>) {
+    const [card] = await db.select().from(issueThreadInteractions).where(eq(issueThreadInteractions.issueId, f.issueId));
+    await issueThreadInteractionService(db).withdrawInteraction({ id: f.issueId, companyId: f.companyId, status: "blocked" },
+      card!.id, { reason: "No longer needed" }, { agentId: f.agentId });
+    await heartbeatService(db).resumeQueuedRuns();
+    const [wake] = await db.select().from(agentWakeupRequests).where(eq(agentWakeupRequests.id, f.parked[0]!.id));
+    const queued = await db.select().from(heartbeatRuns).where(and(eq(heartbeatRuns.companyId, f.companyId),
+      eq(heartbeatRuns.status, "queued")));
+    return { wake: wake!, queued };
+  }
+
+  it("starts the saved message once the card holding it is withdrawn", async () => {
+    const f = await seed("new_card");
+    const { wake, queued } = await withdrawHoldingCard(f);
+    expect(wake.status).not.toBe("deferred_issue_execution");
+    expect(queued).toHaveLength(1);
+    expect(queued[0]!.contextSnapshot).toMatchObject({ previousRunId: f.sourceRunId,
+      explicitUserContinuation: { previousRunId: f.sourceRunId, commentId: f.commentId } });
+  });
+
+  it("does not let a released message from before the stop restart the cancelled run", async () => {
+    const f = await seed("new_card", { commentAt: new Date("2026-11-19T13:45:00Z"), newCardAt: new Date("2026-11-19T13:45:30Z") });
+    expect(f.parked).toHaveLength(1);
+    const { wake, queued } = await withdrawHoldingCard(f);
+    expect(wake.status).toBe("deferred_issue_execution");
+    expect(queued).toEqual([]);
   });
 });

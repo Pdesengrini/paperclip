@@ -57,6 +57,11 @@ export async function writeDeferredExecutionWait(db: Db, scope: { companyId: str
   return saved;
 }
 
+/** Key a decision release leaves on each saved request it freed. A task with an
+ * execution blocker admits saved input only through the execution-wait resume,
+ * which otherwise selects requests that still carry a wait (COR-6210). */
+export const DECISION_RELEASED_AT_KEY = "decisionReleasedAt";
+
 export async function releaseDecisionHeldExecution(tx: object, scope: { companyId: string; issueId?: string | null }) {
   if (!scope.issueId) return;
   const db = tx as Pick<Db, "select" | "update">;
@@ -69,7 +74,8 @@ export async function releaseDecisionHeldExecution(tx: object, scope: { companyI
   if (!receipts.length) return;
   for (const { id } of receipts) await notifyDeferredExecutionWork(tx, { companyId: scope.companyId, requestId: id });
   await db.update(agentWakeupRequests).set({
-    payload: sql`${agentWakeupRequests.payload} - 'executionWait'`,
+    payload: sql`(${agentWakeupRequests.payload} - 'executionWait')
+      || jsonb_build_object(${DECISION_RELEASED_AT_KEY}::text, now())`,
     updatedAt: new Date(),
   }).where(and(held, inArray(agentWakeupRequests.id, receipts.map(receipt => receipt.id))));
 }

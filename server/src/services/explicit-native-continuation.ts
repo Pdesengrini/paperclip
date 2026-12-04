@@ -523,10 +523,12 @@ export async function admitExplicitNativeContinuation(input: {
         !(nativeQueuedSend && (run.runtimeMode === "native" || cancelledStartup) &&
           (authorizedAt > run.finishedAt! || interruptedByThisClick)) &&
         !(queuedInterrupt && response?.source.requiresFreshSession && run.runtimeMode === "native")) return null;
-    // A saved native message sent after Stop is a new user direction. Older
-    // input cannot restart a cancelled run merely because it is still queued.
+    // A saved message sent after Stop is a new user direction, as it is when
+    // sent directly; a conversation turn may have been saved only behind a
+    // decision (COR-6210). Older input cannot restart a cancelled run merely
+    // because it is still queued.
     if (queuedRequest && !queuedInterrupt && run.status === "cancelled" && !unusedAdmission &&
-        !canContinueCancelledRun(run) && !(run.runtimeMode === "native" && authorizedAt > stoppedAt) &&
+        !canContinueCancelledRun(run) && !((run.runtimeMode === "native" || legacyUserTurn) && authorizedAt > stoppedAt) &&
         !(cancelledStartup && authorizedAt > run.finishedAt!)) return null;
     if (retry && run.status === "cancelled" && !canContinueCancelledRun(run) && !cancelledStartup)
       return blocked("cancelled_by_operator", "Inspect the stopped run and send a new message to continue.");

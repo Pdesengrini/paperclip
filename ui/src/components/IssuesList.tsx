@@ -494,6 +494,12 @@ interface IssuesListProps {
    */
   parentIssueIdForCostSummary?: string;
   enableAgentCreatedVisibilityFilter?: boolean;
+  /**
+   * The caller already scoped the list by creator ("Created by me"), so the
+   * saved "Show agent-created tasks" toggle does not apply: every row shows
+   * and the toggle is hidden. The saved setting is left untouched.
+   */
+  agentCreatedTasksAlwaysShown?: boolean;
   hasMoreIssues?: boolean;
   isLoadingMoreIssues?: boolean;
   mutedIssueIds?: Set<string>;
@@ -742,6 +748,7 @@ function StreamlinedIssuesList({
   showProgressSummary = false,
   parentIssueIdForCostSummary,
   enableAgentCreatedVisibilityFilter = false,
+  agentCreatedTasksAlwaysShown = false,
   hasMoreIssues = false,
   isLoadingMoreIssues = false,
   mutedIssueIds,
@@ -832,7 +839,9 @@ function StreamlinedIssuesList({
     ...savedViewState,
     ...sort,
     ...(routineTasksOnly === undefined ? {} : { routineTasksOnly }),
-  }), [savedViewState, sort, routineTasksOnly]);
+    ...(agentCreatedTasksAlwaysShown ? { showAgentCreatedTasks: true } : {}),
+  }), [savedViewState, sort, routineTasksOnly, agentCreatedTasksAlwaysShown]);
+  const agentCreatedToggleEnabled = enableAgentCreatedVisibilityFilter && !agentCreatedTasksAlwaysShown;
   const showAgentCreatedTasks = useShowAgentCreatedTasks(selectedCompanyId, viewStateKey);
   useEffect(() => {
     if (!enableAgentCreatedVisibilityFilter) return;
@@ -1319,7 +1328,7 @@ function StreamlinedIssuesList({
     enabled: !!selectedCompanyId,
   });
 
-  const activeFilterCount = countActiveIssueFilters(viewState, enableAgentCreatedVisibilityFilter);
+  const activeFilterCount = countActiveIssueFilters(viewState, agentCreatedToggleEnabled);
   const boardHighVolume = viewState.viewMode === "board" && filtered.length > KANBAN_BOARD_HIGH_VOLUME_THRESHOLD;
   const boardCompactCards =
     viewState.boardCardDensity === "compact"
@@ -2005,7 +2014,7 @@ function StreamlinedIssuesList({
             labels={labels?.map((label) => ({ id: label.id, name: label.name, color: label.color }))}
             currentUserId={currentUserId}
             enableExternalObjectFilters={externalObjectsEnabled}
-            enableAgentCreatedVisibilityFilter={enableAgentCreatedVisibilityFilter}
+            enableAgentCreatedVisibilityFilter={agentCreatedToggleEnabled}
             iconOnly
             presentation={rowPresentation === "task" ? "streamlined" : "legacy"}
           />

@@ -835,12 +835,16 @@ function StreamlinedIssuesList({
     ),
   );
   // The Tasks URL owns this filter; other collections keep their saved state.
-  const viewState = useMemo(() => ({
+  const persistableViewState = useMemo(() => ({
     ...savedViewState,
     ...sort,
     ...(routineTasksOnly === undefined ? {} : { routineTasksOnly }),
-    ...(agentCreatedTasksAlwaysShown ? { showAgentCreatedTasks: true } : {}),
-  }), [savedViewState, sort, routineTasksOnly, agentCreatedTasksAlwaysShown]);
+  }), [savedViewState, sort, routineTasksOnly]);
+  // The forced toggle is display-only: column saves use `persistableViewState`
+  // and `updateView` drops the key, so other views keep the user's setting.
+  const viewState = useMemo(() => (agentCreatedTasksAlwaysShown
+    ? { ...persistableViewState, showAgentCreatedTasks: true }
+    : persistableViewState), [persistableViewState, agentCreatedTasksAlwaysShown]);
   const agentCreatedToggleEnabled = enableAgentCreatedVisibilityFilter && !agentCreatedTasksAlwaysShown;
   const showAgentCreatedTasks = useShowAgentCreatedTasks(selectedCompanyId, viewStateKey);
   useEffect(() => {
@@ -906,6 +910,7 @@ function StreamlinedIssuesList({
     }
     setViewState((prev) => {
       const next = { ...prev, ...sort, ...patch };
+      if (agentCreatedTasksAlwaysShown) next.showAgentCreatedTasks = prev.showAgentCreatedTasks;
       saveTaskCollectionPreferences(preferenceLocation, {
         viewState: next,
         columns: visibleIssueColumns,
@@ -918,6 +923,7 @@ function StreamlinedIssuesList({
     preferenceLocation.legacyColumnsStorageKey,
     preferenceLocation.legacyViewStorageKey,
     visibleIssueColumns,
+    agentCreatedTasksAlwaysShown,
     onRoutineTasksOnlyChange,
     onSortChange,
     sort,
@@ -1810,7 +1816,7 @@ function StreamlinedIssuesList({
     const normalized = normalizeInboxIssueColumns(next);
     setVisibleIssueColumns(normalized);
     saveTaskCollectionPreferences(preferenceLocation, {
-      viewState,
+      viewState: persistableViewState,
       columns: normalized,
     });
   }, [
@@ -1818,7 +1824,7 @@ function StreamlinedIssuesList({
     preferenceLocation.collectionKey,
     preferenceLocation.legacyColumnsStorageKey,
     preferenceLocation.legacyViewStorageKey,
-    viewState,
+    persistableViewState,
   ]);
 
   const toggleIssueColumn = useCallback((column: InboxIssueColumn, enabled: boolean) => {

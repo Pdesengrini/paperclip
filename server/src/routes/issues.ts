@@ -5955,11 +5955,15 @@ export function issueRoutes(
       reviewPolicy?: IssueReviewPolicy | null;
       /** Used only to name the task in denial copy (plan §6). */
       identifier?: string | null;
-      /** Read again from the issue when both are absent (run-lock check). */
-      checkoutRunId?: string | null;
-      executionRunId?: string | null;
     },
-    options: { allowVisibleIssueWrite?: boolean } = {},
+    options: {
+      allowVisibleIssueWrite?: boolean;
+      /**
+       * Receives the lock a peer write to an in_progress issue was allowed
+       * under, so the caller can make its write conditional on it.
+       */
+      onRunLockChecked?: (lock: IssueRunLock) => void;
+    } = {},
   ) {
     if (!(await assertIssueReadAllowed(req, res, issue))) return false;
     if (req.actor.type !== "agent") return true;
@@ -6030,11 +6034,12 @@ export function issueRoutes(
       ) {
         return true;
       }
-      if (issue.status === "in_progress" && (await liveIssueLockRunId(issue))) {
+      const runLock = await readIssueRunLock(issue, req.actor.runId?.trim() || null);
+      if (runLock.liveRunId) {
         // Run/checkout ownership stays assignee-scoped even though writes are
         // open, so this lock clears when that run ends — the copy routes to
         // comments. The status alone is not a lock: an in_progress task whose
-        // run has ended stays in_progress until someone moves it (COR-6212).
+        // run has ended stays in_progress until someone moves it.
         return denyIssueWrite(
           req,
           res,
@@ -6066,6 +6071,7 @@ export function issueRoutes(
         });
         return false;
       }
+      options.onRunLockChecked?.(runLock.lock);
       return true;
     }
     if (issue.status !== "in_progress") {
@@ -6100,31 +6106,40 @@ export function issueRoutes(
     return true;
   }
 
+  type IssueRunLock = { executionRunId: string | null; checkoutRunId: string | null };
+
   /**
-   * The id of a live run (queued, running, or waiting on a scheduled retry)
-   * that holds the issue's checkout or execution lock, or null when no lock is
-   * set or its run has ended. Lock fields are read from the caller's row when
-   * it carries them.
+   * Reads the issue again at decision time, not from the request's earlier
+   * snapshot, and returns its lock columns. For an in_progress issue it also
+   * returns the id of another live run (queued, running, or waiting on a
+   * scheduled retry) that holds the lock or works on the issue. A queued run
+   * is not stamped on the lock columns until it is claimed, so the lock
+   * columns alone miss it. The caller's own run (`actorRunId`) is not counted.
    */
-  async function liveIssueLockRunId(issue: {
-    id: string;
-    companyId: string;
-    checkoutRunId?: string | null;
-    executionRunId?: string | null;
-  }): Promise<string | null> {
-    const lock = issue.checkoutRunId !== undefined || issue.executionRunId !== undefined
-      ? issue
-      : await svc.getById(issue.id);
-    if (!lock) return null;
+  async function readIssueRunLock(
+    issue: { id: string; companyId: string; status: string },
+    actorRunId: string | null,
+  ): Promise<{ lock: IssueRunLock; liveRunId: string | null }> {
+    const current = await svc.getById(issue.id);
+    const lock = {
+      executionRunId: current?.executionRunId ?? null,
+      checkoutRunId: current?.checkoutRunId ?? null,
+    };
+    if ((current?.status ?? issue.status) !== "in_progress") return { lock, liveRunId: null };
     const runIds = [...new Set([lock.checkoutRunId, lock.executionRunId])]
-      .filter((runId): runId is string => Boolean(runId));
+      .filter((runId): runId is string => Boolean(runId) && runId !== actorRunId);
     for (const runId of runIds) {
       const run = await heartbeat.getRun(runId);
       if (run && run.companyId === issue.companyId && ["queued", "running", "scheduled_retry"].includes(run.status)) {
-        return run.id;
+        return { lock, liveRunId: run.id };
       }
     }
-    return null;
+    const issueRun = await heartbeat.getLiveRunForIssue({
+      companyId: issue.companyId,
+      issueId: issue.id,
+      excludeRunId: actorRunId,
+    });
+    return { lock, liveRunId: issueRun?.id ?? null };
   }
 
   async function assertFreshTaskWatchdogSourceMutation(
@@ -14714,11 +14729,15 @@ export function issueRoutes(
       }
       const commentOnlyUpdate = Boolean(req.body.comment) && Object.keys(req.body).every(key =>
         ["comment", "commentClientRequestId", "attachmentIds", "onBehalfOfUserId"].includes(key));
+      // A peer agent's write is allowed only while no other run holds the task.
+      // Keep the lock that decision read, so the write fails if a run takes
+      // the task before the service locks the row.
+      const peerRunLock: { checked: IssueRunLock | null } = { checked: null };
       const issueMutationAccess = commentOnlyUpdate ? await assertAgentIssueCommentAllowed(req, res, existing) : await assertAgentIssueMutationAllowed(
         req,
         res,
         existing,
-        { allowVisibleIssueWrite: true },
+        { allowVisibleIssueWrite: true, onRunLockChecked: (lock) => { peerRunLock.checked = lock; } },
       );
       if (!issueMutationAccess) return;
       if (req.body.comment && !(await assertBoardCommentNotPaused(req, res, existing))) return;
@@ -15660,6 +15679,8 @@ export function issueRoutes(
       } = { value: null };
       const postCommitActivityPublications: ActivityPublication[] = [];
       const postCommitIssueActions: IssuePostCommitAction[] = [];
+      // The service compares this lock under its row lock (see peerRunLock).
+      const writeExecutionLock = checkedExecutionLock ?? peerRunLock.checked;
       const issueUpdateData = {
         ...updateFields,
         ...(updateFields.parentId !== undefined ? { parentDepthPolicy } : {}),
@@ -15667,7 +15688,7 @@ export function issueRoutes(
         workspaceSelectionActor: req.actor,
         expectedExecutionPolicy,
         expectedStatusVersion,
-        ...(checkedExecutionLock ? { expectedExecutionLock: checkedExecutionLock } : {}),
+        ...(writeExecutionLock ? { expectedExecutionLock: writeExecutionLock } : {}),
         actorAgentId: actor.agentId ?? null,
         actorRunId: actor.agentId ? actor.runId : null,
         actorRunStopId: actor.agentId && interruptedRunId === actor.runId ? issueMutationStopId : null,

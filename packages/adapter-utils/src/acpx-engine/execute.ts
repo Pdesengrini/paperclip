@@ -3208,6 +3208,33 @@ async function emitAcpxLog(ctx: AdapterExecutionContext, payload: Record<string,
 }
 
 /**
+ * COR-3756: summarise what a turn actually did, not only what it narrated.
+ *
+ * ACPX relays tool calls through `onLog`, so they never reach the counted
+ * `onEvent` evidence path. A turn that only runs a shell command or edits a file
+ * therefore has zero narrative output and zero Paperclip evidence while still
+ * doing real work. Record the tool calls separately so the liveness classifier can
+ * tell that turn apart from a silent empty-end_turn no-op.
+ */
+export function summarizeAssistantTurnActivity(input: {
+  outputSegments: string[];
+  toolCallIds: Iterable<string>;
+  toolCallsWithoutId?: number;
+}) {
+  const distinctToolCallIds = new Set<string>();
+  for (const toolCallId of input.toolCallIds) {
+    if (toolCallId) distinctToolCallIds.add(toolCallId);
+  }
+  return {
+    assistantOutputChars: input.outputSegments.reduce(
+      (total, segment) => total + (segment ?? "").trim().length,
+      0,
+    ),
+    assistantToolCalls: distinctToolCallIds.size + Math.max(0, input.toolCallsWithoutId ?? 0),
+  };
+}
+
+/**
  * Build the short run summary that Paperclip may auto-post as an issue comment
  * when the agent leaves no comment of its own.
  *
@@ -4989,6 +5016,11 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
       // segmented on tool starts so multi-step narration is not glued into one
       // automatic comment dump.
       const outputSegments: string[] = [];
+      // Distinct tool calls the adapter relayed this turn, deduplicated by
+      // toolCallId. ACPX sends these through onLog, not onEvent, so without this
+      // counter a tool-only turn looks identical to a silent empty-end_turn no-op.
+      const observedToolCallIds = new Set<string>();
+      let toolCallsWithoutId = 0;
       let currentOutputChunk: string[] = [];
       const flushOutputSegment = () => {
         if (currentOutputChunk.length === 0) return;
@@ -5263,8 +5295,11 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
             // into status text. They cannot establish complete action outcomes.
             if (event.type === "status" && /^(fs|terminal)\//.test(event.text)) incompleteToolInventory = true;
             if (event.type === "tool_call") {
-              if (!event.toolCallId) incompleteToolInventory = true;
-              else {
+              if (!event.toolCallId) {
+                incompleteToolInventory = true;
+                toolCallsWithoutId += 1;
+              } else {
+                observedToolCallIds.add(event.toolCallId);
                 const previous = interruptionTools.get(event.toolCallId);
                 interruptionTools.set(event.toolCallId, {
                   kind: event.kind ?? previous?.kind,
@@ -5522,12 +5557,15 @@ export function createAcpxEngineExecutor(deps: AcpxEngineExecutorOptions = {}) {
             // COR-3756: authoritative count of assistant narrative emitted this turn.
             // buildAcpxRunSummary falls back to the bare stop reason ("end_turn") when
             // there are no output segments, so `summary` alone cannot tell an empty
-            // no-op turn apart from a real one. Zero here means the model produced no
-            // narrative text — the silent kimi-code/k3 empty-end_turn signature.
-            assistantOutputChars: outputSegments.reduce(
-              (total, segment) => total + (segment ?? "").trim().length,
-              0,
-            ),
+            // no-op turn apart from a real one. Zero narrative means the model produced
+            // no text — the silent kimi-code/k3 empty-end_turn signature.
+            // `assistantToolCalls` keeps a tool-only turn out of that signature: ACPX
+            // relays tool calls through onLog, so they are real work even with no text.
+            ...summarizeAssistantTurnActivity({
+              outputSegments,
+              toolCallIds: observedToolCallIds,
+              toolCallsWithoutId,
+            }),
             ...(turnUsage.usageDetail ? { usage: turnUsage.usageDetail } : {}),
             ...(turnUsage.cumulativeCostUsd != null
               ? { cumulativeCostUsd: turnUsage.cumulativeCostUsd }

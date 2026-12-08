@@ -305,6 +305,30 @@ describe("run liveness classifier", () => {
     expect(classification.lastUsefulActionAt).toBe(latestEvidenceAt);
   });
 
+  // COR-3756 (Greptile P1 on PR #15097): ACPX relays tool calls through onLog, not
+  // the counted onEvent path, so a shell command or file edit that leaves no
+  // Paperclip comment/document/activity still has zero narrative and zero concrete
+  // evidence. The engine records those calls in `assistantToolCalls`; the empty-turn
+  // guard must not fire on that turn or it starts an unnecessary continuation.
+  it("does not flag a tool-only turn recorded only in the adapter log as an empty no-op", () => {
+    const classification = classifyRunLiveness({
+      ...baseInput,
+      resultJson: {
+        status: "completed",
+        summary: "end_turn",
+        assistantOutputChars: 0,
+        assistantToolCalls: 3,
+      },
+      stdoutExcerpt: [
+        '{"type":"acpx.tool_call","name":"Terminal","status":"completed"}',
+        '{"type":"acpx.tool_call","name":"Edit","status":"completed"}',
+      ].join("\n"),
+      evidence: null,
+    });
+
+    expect(classification.livenessState).not.toBe("empty_response");
+  });
+
   it("does not flag a narrative-only taskless sweep (no concrete evidence) as an empty no-op", () => {
     const classification = classifyRunLiveness({
       ...baseInput,

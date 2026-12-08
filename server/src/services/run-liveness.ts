@@ -196,7 +196,17 @@ function actionabilityText(input: RunLivenessClassificationInput) {
 }
 
 export function hasUsefulOutput(input: RunLivenessClassificationInput) {
-  return combinedOutput(input).length > 0;
+  return hasRecordedToolActivity(input.resultJson) || combinedOutput(input).length > 0;
+}
+
+// COR-3756: ACPX relays tool calls through onLog, not the counted onEvent/evidence
+// path, so a tool-only turn can leave no Paperclip comment, document, activity or
+// run event while still doing real work (a shell command, a file edit). The engine
+// records those calls in `assistantToolCalls`; treat any recorded call as activity.
+function hasRecordedToolActivity(resultJson: Record<string, unknown> | null | undefined) {
+  if (!resultJson) return false;
+  const calls = resultJson.assistantToolCalls;
+  return typeof calls === "number" && Number.isFinite(calls) && calls > 0;
 }
 
 // COR-3756: a clean turn whose adapter reported zero assistant narrative is the
@@ -205,12 +215,17 @@ export function hasUsefulOutput(input: RunLivenessClassificationInput) {
 // fallback `summary` (which leaks the bare stop reason, e.g. "end_turn", as if it
 // were content). The field is only present on acpx runs; when it is absent we
 // return false so non-acpx adapters and historical runs keep their prior behavior.
+//
+// Greptile P1 on PR #15097: a tool-only ACPX turn reaches this branch with zero
+// narrative after doing real work. A recorded tool call means the turn was not
+// empty, even when the work left no concrete Paperclip evidence.
 export function reportedEmptyAssistantTurn(
   resultJson: Record<string, unknown> | null | undefined,
 ) {
   if (!resultJson) return false;
   const chars = resultJson.assistantOutputChars;
-  return typeof chars === "number" && Number.isFinite(chars) && chars <= 0;
+  if (typeof chars !== "number" || !Number.isFinite(chars) || chars > 0) return false;
+  return !hasRecordedToolActivity(resultJson);
 }
 
 export function declaredBlocker(input: RunLivenessClassificationInput) {

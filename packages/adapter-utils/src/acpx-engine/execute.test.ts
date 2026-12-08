@@ -38,6 +38,7 @@ import {
   rewriteGeminiAcpFlagForVersion,
   summarizeAcpProcessTerminal,
   summarizeAcpStopActivity,
+  summarizeAssistantTurnActivity,
   summarizeAcpxTurnUsage,
   type AcpxEngineExecutorOptions,
 } from "./execute.js";
@@ -1439,6 +1440,22 @@ describe("shared ACPX engine runtime behavior", () => {
       }),
     ).toBe("final update");
     expect(buildAcpxRunSummary({ outputSegments: ["", "  "], fallback: "end_turn" })).toBe("end_turn");
+  });
+
+  // COR-3756 (Greptile P1 on PR #15097): a tool-only turn has no narrative, so the
+  // liveness classifier needs the separate tool-call count to avoid calling it an
+  // empty no-op. Distinct calls are counted once across their updates.
+  it("summarizeAssistantTurnActivity counts tool calls separately from narrative", () => {
+    expect(summarizeAssistantTurnActivity({
+      outputSegments: [],
+      toolCallIds: ["tool-1", "tool-1", "tool-2"],
+    })).toEqual({ assistantOutputChars: 0, assistantToolCalls: 2 });
+
+    expect(summarizeAssistantTurnActivity({
+      outputSegments: ["Checking the file.", "Done."],
+      toolCallIds: ["tool-1"],
+      toolCallsWithoutId: 1,
+    })).toEqual({ assistantOutputChars: 23, assistantToolCalls: 2 });
   });
 
   it("coalesces placeholder-title tool updates when the adapter opts in", async () => {

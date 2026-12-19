@@ -1,9 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { eq } from "drizzle-orm";
 import { afterAll, beforeAll, describe, expect, it } from "vitest";
-import { agents, agentWakeupRequests, companies, createDb, environmentLeases, heartbeatRunEvents, heartbeatRuns, issueComments, issueRecoveryActions, issueThreadInteractions, issues } from "@paperclipai/db";
+import { agents, agentWakeupRequests, companies, createDb, environmentLeases, heartbeatRunEvents, heartbeatRuns, issueComments, issueRecoveryActions, issueRelations, issueThreadInteractions, issues } from "@paperclipai/db";
 import { heartbeatService } from "../services/heartbeat.js";
 import { recoveryService } from "../services/recovery/service.js";
+import { legacyDispositionFingerprint } from "../services/recovery/legacy-continuation.js";
 import { startEmbeddedPostgresTestDatabase } from "./helpers/embedded-postgres.js";
 import { createPostgresRunDispatchAdapter } from "../modules/run-dispatch/adapters/postgres.js";
 import { legacyExecutionNeedsReconciliationWithEvidence, terminalizeLegacyExecution } from "../services/legacy-execution-recovery.js";
@@ -350,5 +351,45 @@ describe("legacy continuation persisted authority", () => {
     expect(await f.runs()).toHaveLength(2);
     const repair = (await f.runs()).find(r => r.id !== f.runId)!;
     expect(repair.contextSnapshot).toMatchObject({ legacyDispositionEpisode: { id: f.runId, attempt: 1 } });
+  });
+  // COR-7221: an in_progress task whose only blocker is cancelled, parked by a
+  // successful run. Admission refused the repair wake without a receipt, so each
+  // pass inserted and cancelled one action, and that write re-selected the task
+  // for the next changed-task pass (~2 rows/s on a live server).
+  async function parkedBehindCancelledBlocker() {
+    const f = await fixture();
+    const [blocker] = await db.insert(issues).values({ companyId: f.companyId, title: "Review", status: "cancelled" }).returning();
+    await db.insert(issueRelations).values({ companyId: f.companyId, issueId: blocker.id, relatedIssueId: f.issueId, type: "blocks" });
+    const rejecting = () => recoveryService(db, { enqueueWakeup: async () => null });
+    return { ...f, rejecting };
+  }
+  it("does not re-create a repair action each pass while admission keeps rejecting the same parked state", async () => {
+    const f = await parkedBehindCancelledBlocker();
+    for (let pass = 0; pass < 3; pass += 1) await f.rejecting().reconcileStrandedAssignedIssues({ companyId: f.companyId });
+    const actions = await f.actions();
+    expect(actions).toHaveLength(1);
+    expect(actions[0]).toMatchObject({ status: "cancelled", resolutionNote: "repair_admission_rejected" });
+    expect(await f.runs()).toHaveLength(1);
+  });
+  it("retries a rejected admission once the parked state changes", async () => {
+    const f = await parkedBehindCancelledBlocker();
+    await f.rejecting().reconcileStrandedAssignedIssues({ companyId: f.companyId });
+    await db.update(issues).set({ updatedAt: new Date(Date.now() + 1_000) }).where(eq(issues.id, f.issueId));
+    await f.createRecovery().reconcileStrandedAssignedIssues({ companyId: f.companyId });
+    expect(await f.runs()).toHaveLength(2);
+    expect((await f.actions()).filter(a => a.status === "active")).toHaveLength(1);
+  });
+  it("the active-action sweep keeps the legacy fingerprint for an unscheduled legacy repair", async () => {
+    const f = await parkedBehindCancelledBlocker();
+    const fingerprint = legacyDispositionFingerprint(f.companyId, f.issueId, f.agentId, f.runId);
+    await db.insert(issueRecoveryActions).values({ companyId: f.companyId, sourceIssueId: f.issueId,
+      kind: "deliberate_wait_without_target", cause: "deliberate_wait_without_target", ownerType: "agent",
+      ownerAgentId: f.agentId, fingerprint, nextAction: "Record a disposition",
+      evidence: { sourceIssueId: f.issueId, latestRunId: f.runId, sourceStateFingerprint: fingerprint },
+      wakePolicy: { type: "bounded_owner_disposition_repair", retryAgentId: f.agentId, attempt: 0, maxAttempts: 2 } });
+    for (let pass = 0; pass < 2; pass += 1) await f.rejecting().reconcileActiveRecoveryActions({ companyId: f.companyId });
+    const actions = await f.actions();
+    expect(actions.map(a => a.fingerprint)).toEqual([fingerprint]);
+    expect(actions.map(a => a.resolutionNote)).not.toContain("source_state_changed");
   });
 });

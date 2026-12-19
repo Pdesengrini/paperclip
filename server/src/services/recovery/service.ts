@@ -197,6 +197,7 @@ import {
   readDispositionRepairDurableWaitingState,
   dispositionRepairIssueFields,
   dispositionRepairDelayMs,
+  DISPOSITION_REPAIR_ADMISSION_RETRY_COOLDOWN_MS,
   DISPOSITION_REPAIR_MAX_ATTEMPTS,
 } from "./disposition-repair.js";
 import {
@@ -3316,6 +3317,34 @@ export function recoveryService(
     });
   }
 
+  // A refused repair admission leaves no wake or receipt to wait on. Asking
+  // again on every pass inserted and cancelled one action per pass, and that
+  // write re-selected the task for the next changed-task pass: ~2 rows/s for
+  // one parked task (COR-7221). Ask again only after the task changes or the
+  // cooldown passes. A new source run changes the fingerprint.
+  async function repairAdmissionRecentlyRejected(
+    issue: Pick<RecoveryIssue, "id" | "companyId" | "updatedAt">,
+    fingerprint: string,
+  ) {
+    const since = new Date(Math.max(
+      issue.updatedAt.getTime(),
+      Date.now() - DISPOSITION_REPAIR_ADMISSION_RETRY_COOLDOWN_MS,
+    ));
+    const [rejected] = await db
+      .select({ id: issueRecoveryActions.id })
+      .from(issueRecoveryActions)
+      .where(and(
+        eq(issueRecoveryActions.companyId, issue.companyId),
+        eq(issueRecoveryActions.sourceIssueId, issue.id),
+        eq(issueRecoveryActions.status, "cancelled"),
+        eq(issueRecoveryActions.fingerprint, fingerprint),
+        eq(issueRecoveryActions.resolutionNote, "repair_admission_rejected"),
+        gt(issueRecoveryActions.resolvedAt, since),
+      ))
+      .limit(1);
+    return Boolean(rejected);
+  }
+
   async function ensureDispositionRepairAction(input: {
     issue: RecoveryIssue;
     latestRun: LatestIssueRun;
@@ -3826,9 +3855,18 @@ export function recoveryService(
             Math.floor(asNumber(wakePolicy.attempt, action.attemptCount)),
           ),
         );
-        const outcome = await reconcileDispositionRepair(issue, latestRun, {
-          historicalAttemptCount: persistedAttempt,
-        });
+        // A legacy repair that admission never scheduled has no repair run to
+        // carry its episode. Reconcile it from its source run while that run is
+        // still the latest, or the generic classifier re-keys the same parked
+        // state and the two paths cancel each other's action (COR-7221).
+        const legacySourceRunId = !latestRun && action.fingerprint.startsWith("legacy_disposition:")
+          ? readNonEmptyString(parseObject(action.evidence).latestRunId) : null;
+        const outcome = legacySourceRunId &&
+          (await getLatestIssueRun(issue.companyId, issue.id))?.id === legacySourceRunId
+          ? await reconcileLegacyContinuation(legacySourceRunId)
+          : await reconcileDispositionRepair(issue, latestRun, {
+            historicalAttemptCount: persistedAttempt,
+          });
         if (outcome === "queued") {
           result.requeued += 1;
           result.issueIds.push(issue.id);
@@ -4120,6 +4158,7 @@ export function recoveryService(
       const decision = await decidePersistedLegacyContinuation(current, latestRun.id, state, episode);
       if (decision.kind === "skip") return "skipped";
       state.fingerprint = legacyDispositionFingerprint(current.companyId, current.id, latestRun.agentId, episode.id);
+      if (await repairAdmissionRecentlyRejected(current, state.fingerprint)) return "skipped";
     }
     if (state.hasActiveExecutionPath) return "skipped";
     if (state.hasDurableWaitingPath) {

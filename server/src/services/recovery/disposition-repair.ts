@@ -17,6 +17,8 @@ const ACTIVE_RUN_STATUSES = ["queued", "running", "scheduled_retry"] as const;
 
 export const DISPOSITION_REPAIR_MAX_ATTEMPTS = 5;
 export const DISPOSITION_REPAIR_BASE_DELAYS_MS = [0, 60_000, 120_000, 240_000, 480_000] as const;
+/** How long an unchanged task waits before a refused repair admission is asked again. */
+export const DISPOSITION_REPAIR_ADMISSION_RETRY_COOLDOWN_MS = 10 * 60_000;
 
 type DispositionRepairIssue = Pick<
   typeof issues.$inferSelect,

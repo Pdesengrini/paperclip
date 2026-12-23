@@ -4496,9 +4496,7 @@ export function createHeartbeatQueue(db: Db, dependencies: HeartbeatQueueDepende
 
           // Blocked descendants should stay idle until the final blocker resolves.
           // Human comment/mention wakes are the exception: they may run in a
-          // bounded interaction mode so the assignee can answer or triage. An
-          // assignment that carries a comment (reassign + comment in one PATCH)
-          // counts as a comment wake; a bare assignment does not.
+          // bounded interaction mode so the assignee can answer or triage.
           // A stalled child or blocker (issue_blocker_stalled, once per stall)
           // is the other exception: the assignee must be able to re-delegate,
           // escalate or block with a reason while that dependency is stuck.

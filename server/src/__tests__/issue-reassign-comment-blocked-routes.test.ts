@@ -58,10 +58,6 @@ if (!embeddedPostgresSupport.supported) {
   );
 }
 
-// A board comment sent together with a reassignment must reach the new
-// assignee even while the task has an open blocker, the same way a plain
-// comment does. Before the fix only an `issue_assigned` wake was queued, the
-// dependency gate held it, and the comment was never delivered.
 describeEmbeddedPostgres("reassign with a comment on a blocked issue", () => {
   let db!: ReturnType<typeof createDb>;
   let tempDb: Awaited<ReturnType<typeof startEmbeddedPostgresTestDatabase>> | null = null;
@@ -75,7 +71,6 @@ describeEmbeddedPostgres("reassign with a comment on a blocked issue", () => {
     mockAdapterExecute.mockClear();
     runningProcesses.clear();
     await drainHeartbeatRunsToQuiescence(db, heartbeatService(db));
-    // Each case owns the whole disposable database.
     await db.execute(sql`TRUNCATE TABLE companies CASCADE`);
   });
 
@@ -104,7 +99,6 @@ describeEmbeddedPostgres("reassign with a comment on a blocked issue", () => {
 
   async function seedBlockedIssue() {
     const companyId = randomUUID();
-    // The responsible user must exist for the run to pass execution setup.
     await db.insert(authUsers).values({
       id: "board-user-1",
       name: "Board",
